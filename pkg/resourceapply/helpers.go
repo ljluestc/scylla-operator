@@ -357,6 +357,11 @@ func ApplyGenericWithHandlers[T kubeinterfaces.ObjectInterface](
 	if len(requiredCopy.GetResourceVersion()) == 0 {
 		requiredCopy.SetResourceVersion(existing.GetResourceVersion())
 	}
+	// Set UID precondition to ensure metadata inheritance done from "existing" can't be applied
+	// to a different object incarnation that reused the same name.
+	if len(requiredCopy.GetUID()) == 0 {
+		requiredCopy.SetUID(existing.GetUID())
+	}
 
 	actual, err := control.Update(
 		ctx,

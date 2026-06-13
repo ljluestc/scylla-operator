@@ -21,6 +21,7 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestApplyService(t *testing.T) {
@@ -563,6 +564,82 @@ func TestApplyService(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestApplyServiceSetsUIDPreconditionFromCachedObject(t *testing.T) {
+	t.Parallel()
+
+	newService := func() *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "test",
+				Labels:    map[string]string{},
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						Controller:         pointer.Ptr(true),
+						UID:                "abcdefgh",
+						APIVersion:         "scylla.scylladb.com/v1",
+						Kind:               "ScyllaCluster",
+						Name:               "basic",
+						BlockOwnerDeletion: pointer.Ptr(true),
+					},
+				},
+			},
+		}
+	}
+
+	existing := newService()
+	apimachineryutilruntime.Must(SetHashAnnotation(existing))
+	existing.UID = "existing-uid"
+	existing.ResourceVersion = "21"
+
+	required := newService()
+	required.Labels["foo"] = "bar"
+
+	client := fake.NewSimpleClientset(existing.DeepCopy())
+	serviceCache := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	err := serviceCache.Add(existing.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svcLister := corev1listers.NewServiceLister(serviceCache)
+
+	var updated *corev1.Service
+	client.Fake.PrependReactor("update", "services", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updateAction, ok := action.(k8stesting.UpdateAction)
+		if !ok {
+			t.Fatalf("expected UpdateAction, got %T", action)
+		}
+
+		service, ok := updateAction.GetObject().(*corev1.Service)
+		if !ok {
+			t.Fatalf("expected *corev1.Service object, got %T", updateAction.GetObject())
+		}
+
+		updated = service.DeepCopy()
+		return false, nil, nil
+	})
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer ctxCancel()
+
+	recorder := record.NewFakeRecorder(10)
+	_, changed, err := ApplyService(ctx, client.CoreV1(), svcLister, recorder, required, ApplyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true, got false")
+	}
+
+	if updated == nil {
+		t.Fatalf("expected update request to be sent")
+	}
+
+	if updated.UID != existing.UID {
+		t.Fatalf("expected updated UID %q, got %q", existing.UID, updated.UID)
 	}
 }
 
